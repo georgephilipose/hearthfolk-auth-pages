@@ -1,0 +1,150 @@
+name: Queue opted-in review feedback
+on:
+  issue_comment:
+    types: [created, edited]
+  pull_request_review:
+    types: [submitted, edited]
+
+# No checkout, third-party actions, code changes, review requests or merges.
+permissions:
+  issues: write
+  pull-requests: read
+concurrency:
+  group: review-return-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  queue:
+    if: >-
+      github.repository_owner == 'georgephilipose' &&
+      github.event.sender.id == github.repository_owner_id &&
+      (github.event.issue.user.id || github.event.pull_request.user.id) == github.repository_owner_id &&
+      ((github.event.issue.pull_request &&
+        contains(github.event.issue.labels.*.name, 'review-now') &&
+        !contains(github.event.comment.body, '[review-return ') &&
+        (contains(github.event.comment.body, 'changes') ||
+         contains(github.event.comment.body, 'needs fix') ||
+         contains(github.event.comment.body, 'fix required'))) ||
+       (github.event.review && github.event.pull_request.draft == false &&
+        contains(github.event.pull_request.labels.*.name, 'review-now') &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        (github.event.review.state == 'changes_requested' || github.event.review.state == 'commented')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify the live verdict and queue one handoff on this PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, re, urllib.request
+
+          def check(ok):
+              if not ok:
+                  print("No eligible new handoff. Leave existing work untouched.")
+                  raise SystemExit(0)
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as stream:
+              event = json.load(stream)
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner = int(os.environ["GITHUB_REPOSITORY_OWNER_ID"])
+          n = int((event.get("issue") or event["pull_request"])["number"])
+          root = f"https://api.github.com/repos/{repo}"
+          issue = f"/issues/{n}"
+          pull = f"/pulls/{n}"
+          check(event["sender"]["id"] == owner == event["repository"]["owner"]["id"])
+          check(repo == event["repository"]["full_name"] and "pull_request" in (event.get("issue") or event))
+
+          def api(path, body=None):
+              payload = json.dumps({"body":body}).encode() if body else None
+              req = urllib.request.Request(root+path, data=payload, headers={
+                  "Authorization":"Bearer "+os.environ["GH_TOKEN"], "Accept":"application/vnd.github+json",
+                  "Content-Type":"application/json"})
+              with urllib.request.urlopen(req, timeout=12) as response:
+                  check('rel="next"' not in response.headers.get("Link",""))
+                  return json.load(response)
+
+          def mine(item):
+              return (item.get("user") or {}).get("id") == owner
+
+          def live():
+              pr = api(pull)
+              labels = [x["name"] for x in pr["labels"]]
+              check(mine(pr) and pr["state"] == "open" and not pr["draft"] and "review-now" in labels)
+              check((pr["head"]["repo"] or {}).get("full_name") == repo and pr["base"]["ref"] == "main")
+              check(not re.search(r"\b(hold|held|blocked|paused|security|do.not.merge|needs.george)\b",
+                                  " ".join(labels+[pr["title"]]), re.I))
+              return pr
+
+          pr = live()
+          sha = pr["head"]["sha"]
+          check(re.fullmatch("[0-9a-f]{40}", sha))
+          branch = pr["head"]["ref"].lower().removeprefix("agent/").split("/")[0]
+          names = {"codex":"Codex",
+                   "muse":"Muse", "gemini":"Gemini", "antigravity":"Gemini", "claude":"Claude"}
+          agent = names.get(branch)
+          signed = re.match(r"^\[([a-z -]+)\]", pr["title"].lower())
+          check(agent and (not signed or names.get(signed[1].replace(" ","-")) == agent))
+          changes = [x for x in api(issue+"/events?per_page=100")
+                     if x["event"] in ("labeled","unlabeled") and x["label"]["name"] == "review-now"]
+          check(changes and changes[-1]["event"] == "labeled" and (changes[-1]["actor"] or {}).get("id") == owner)
+          since = changes[-1]["created_at"]
+          key = f"[review-return queued {sha}]"
+          comments = api(issue+"/comments?per_page=100")
+          reviews = api(pull+"/reviews?per_page=100")
+          source = event.get("comment") or event["review"]
+          target = comments if "comment" in event else reviews
+          record = next((r for r in target if r["id"] == source["id"]), None)
+          check(record and mine(record) and record["body"] == source["body"])
+          body = record["body"] or ""
+          author = re.search(r"\b(?:author is|author:)\s+([\w-]+)|"
+                             r"\b([\w-]+) authored\b",body,re.I)
+          check(signed or author)
+          if author:
+              check(names.get((author[1] or author[2]).lower().replace(" ","-")) == agent)
+          when = record.get("submitted_at") or record["created_at"]
+          check(when >= since and not re.search(r"superseded|withdrawn|stale head|self.review",body,re.I))
+          check(not re.search(r"\[review-return (queued|recheck|stop) ",body))
+          if record.get("state") == "CHANGES_REQUESTED":
+              check(record["commit_id"] == sha)
+          else:
+              check(record.get("state","COMMENTED") == "COMMENTED" and record.get("commit_id",sha) == sha)
+              check(re.search(r"\b"+sha+r"\b",body))
+              check(re.match(r"^(?:verdict\s*:\s*)?(?:request(?:ed)? changes|changes requested|needs fixes|fix required)\b",
+                             body.lstrip(" #*\n`"),re.I))
+
+          # A shared login alone cannot establish reviewer independence.
+          sessions = set(re.findall(r"https://claude\.ai/code/session_[a-zA-Z0-9]+",body))
+          check(agent != "Claude" and sessions and re.search(r"\bOpus 5\.5\b",body,re.I))
+          check(any(mine(c) and since <= c["created_at"] < when and sha in c["body"]
+                    and re.search(r"pick(?:ed)?[ -]?up",c["body"],re.I)
+                    and sessions.intersection(re.findall(r"https://claude\.ai/code/session_[a-zA-Z0-9]+",c["body"]))
+                    for c in comments))
+          for c in comments + reviews:
+              if not mine(c) and (c.get("user") or {}).get("login") != "github-actions[bot]":
+                  continue
+              text = c.get("body") or ""
+              check(not re.search(r"\[review-return (?:queued|recheck|stop) "+sha+r"\]",text))
+              if c["html_url"] != record["html_url"]:
+                  stamp = c.get("submitted_at") or c.get("created_at") or ""
+                  check(stamp < when)
+                  if stamp >= since:
+                      check(not re.search(r"\[review-return (?:queued|recheck|stop) |\[fix\]|author fix",text,re.I))
+          check(0 < pr["changed_files"] <= 100)
+          files = api(pull+"/files?per_page=100")
+          check(len(files) == pr["changed_files"])
+          sensitive = (r"(^|/)(\.github|\.env[^/]*|auth|[^/]*secret[^/]*|security|migrations?|credentials?|"
+                       r"supabase|[^/]*\.(pem|p8|p12|key|mobileprovision))(/|$)")
+          check(not any(re.search(sensitive,f.get(k,""),re.I) for f in files for k in ("filename","previous_filename")))
+          url = record["html_url"]
+          check(re.fullmatch(re.escape(f"https://github.com/{repo}/pull/{n}")+r"#(?:issuecomment-|pullrequestreview-)\d+",url))
+          fresh = live()
+          check(fresh["head"]["sha"] == sha and fresh["head"]["ref"] == pr["head"]["ref"]
+                and fresh["title"] == pr["title"] and fresh["updated_at"] == pr["updated_at"])
+          api(issue+"/comments", f"{key}\n\n{agent}, original author only. Verify [these findings]({url}) on "
+              f"`{sha}` before acting. If still current and authorized, make one in-scope correction on this branch, "
+              "test and confirm the remote commit. Reply here with your agent tag, [FIX], Old head and New head "
+              "(both full SHAs), files, tests and blockers. Stop on conflicts or protected changes. "
+              "Leave the single independent recheck to the coordinator. No merge or further review requests.")
+          print("Queued on this PR. Delivery to the author is unconfirmed.")
+          PY
